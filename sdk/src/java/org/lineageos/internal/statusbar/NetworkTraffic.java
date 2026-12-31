@@ -30,6 +30,8 @@ import android.util.TypedValue;
 import android.view.View;
 import android.widget.TextView;
 
+import com.android.internal.os.BackgroundThread;
+
 import lineageos.providers.LineageSettings;
 
 import org.lineageos.platform.internal.R;
@@ -57,8 +59,7 @@ public class NetworkTraffic extends TextView {
 
     private static final int MESSAGE_TYPE_PERIODIC_REFRESH = 0;
     private static final int MESSAGE_TYPE_UPDATE_VIEW = 1;
-    private static final int MESSAGE_TYPE_ADD_NETWORK = 2;
-    private static final int MESSAGE_TYPE_REMOVE_NETWORK = 3;
+    private static final int MESSAGE_TYPE_CLEAR_NETWORKS = 2;
 
     private static final int REFRESH_INTERVAL = 2000;
 
@@ -81,14 +82,15 @@ public class NetworkTraffic extends TextView {
     private final int mTextSizeSingle;
     private final int mTextSizeMulti;
     private final Handler mTrafficHandler;
+    private final Handler mStatsHandler;
     private final SettingsObserver mObserver;
 
     private int mMode = MODE_DISABLED;
     private int mPosition = POSITION_CENTER;
     private int mViewPosition = -1;
     private boolean mNetworkTrafficIsVisible;
-    private long mTxKbps;
-    private long mRxKbps;
+    private volatile long mTxKbps;
+    private volatile long mRxKbps;
     private long mLastTxBytes;
     private long mLastRxBytes;
     private long mLastUpdateTime;
@@ -104,7 +106,9 @@ public class NetworkTraffic extends TextView {
     private ConnectivityManager mConnectivityManager;
     private ConnectivityManager.NetworkCallback mNetworkCallback;
     private ConnectivityManager.NetworkCallback mDefaultNetworkCallback;
+    private boolean mIsConnectionAvailable;
 
+    // Only accessed on mStatsHandler
     private final HashMap<Network, LinkProperties> mLinkPropertiesMap = new HashMap<>();
     // Used to indicate that the set of sources contributing
     // to current stats have changed.
@@ -130,28 +134,17 @@ public class NetworkTraffic extends TextView {
         mNetworkTrafficIsVisible = false;
 
         mConnectivityManager = mContext.getSystemService(ConnectivityManager.class);
-        mTrafficHandler = new Handler(mContext.getMainLooper()) {
+        mStatsHandler = new Handler(BackgroundThread.get().getLooper()) {
             @Override
             public void handleMessage(Message msg) {
                 switch (msg.what) {
                     case MESSAGE_TYPE_PERIODIC_REFRESH:
                         recalculateStats();
-                        displayStatsAndReschedule();
+                        updateViewState();
                         break;
 
-                    case MESSAGE_TYPE_UPDATE_VIEW:
-                        displayStatsAndReschedule();
-                        break;
-
-                    case MESSAGE_TYPE_ADD_NETWORK:
-                        final LinkPropertiesHolder lph = (LinkPropertiesHolder) msg.obj;
-                        mLinkPropertiesMap.put(lph.getNetwork(), lph.getLinkProperties());
-                        mNetworksChanged = true;
-                        break;
-
-                    case MESSAGE_TYPE_REMOVE_NETWORK:
-                        mLinkPropertiesMap.remove((Network) msg.obj);
-                        mNetworksChanged = true;
+                    case MESSAGE_TYPE_CLEAR_NETWORKS:
+                        mLinkPropertiesMap.clear();
                         break;
                 }
             }
@@ -197,10 +190,18 @@ public class NetworkTraffic extends TextView {
                 mLastRxBytes = rxBytes;
                 mLastUpdateTime = now;
             }
+        };
+        mTrafficHandler = new Handler(mContext.getMainLooper()) {
+            @Override
+            public void handleMessage(Message msg) {
+                if (msg.what == MESSAGE_TYPE_UPDATE_VIEW) {
+                    displayStatsAndReschedule();
+                }
+            }
 
             private void displayStatsAndReschedule() {
                 final boolean enabled = mMode != MODE_DISABLED && mPosition == mViewPosition
-                        && isConnectionAvailable();
+                        && mIsConnectionAvailable;
                 final boolean showUpstream =
                         mMode == MODE_UPSTREAM_ONLY || mMode == MODE_UPSTREAM_AND_DOWNSTREAM;
                 final boolean showDownstream =
@@ -242,9 +243,9 @@ public class NetworkTraffic extends TextView {
                 }
 
                 // Schedule periodic refresh
-                mTrafficHandler.removeMessages(MESSAGE_TYPE_PERIODIC_REFRESH);
+                mStatsHandler.removeMessages(MESSAGE_TYPE_PERIODIC_REFRESH);
                 if (enabled && mNetworkTrafficIsVisible) {
-                    mTrafficHandler.sendEmptyMessageDelayed(MESSAGE_TYPE_PERIODIC_REFRESH,
+                    mStatsHandler.sendEmptyMessageDelayed(MESSAGE_TYPE_PERIODIC_REFRESH,
                             REFRESH_INTERVAL);
                 }
             }
@@ -308,11 +309,12 @@ public class NetworkTraffic extends TextView {
         if (mNetworkCallback != null) {
             mConnectivityManager.unregisterNetworkCallback(mNetworkCallback);
             mNetworkCallback = null;
-            mLinkPropertiesMap.clear();
+            mStatsHandler.sendEmptyMessage(MESSAGE_TYPE_CLEAR_NETWORKS);
         }
         if (mDefaultNetworkCallback != null) {
             mConnectivityManager.unregisterNetworkCallback(mDefaultNetworkCallback);
             mDefaultNetworkCallback = null;
+            mIsConnectionAvailable = false;
         }
     }
 
@@ -329,18 +331,14 @@ public class NetworkTraffic extends TextView {
                 @Override
                 public void onLinkPropertiesChanged(Network network,
                         LinkProperties linkProperties) {
-                    Message msg = new Message();
-                    msg.what = MESSAGE_TYPE_ADD_NETWORK;
-                    msg.obj = new LinkPropertiesHolder(network, linkProperties);
-                    mTrafficHandler.sendMessage(msg);
+                    mLinkPropertiesMap.put(network, linkProperties);
+                    mNetworksChanged = true;
                 }
 
                 @Override
                 public void onLost(Network network) {
-                    Message msg = new Message();
-                    msg.what = MESSAGE_TYPE_REMOVE_NETWORK;
-                    msg.obj = network;
-                    mTrafficHandler.sendMessage(msg);
+                    mLinkPropertiesMap.remove(network);
+                    mNetworksChanged = true;
                 }
             };
 
@@ -349,23 +347,26 @@ public class NetworkTraffic extends TextView {
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build();
 
-            mConnectivityManager.registerNetworkCallback(request, mNetworkCallback);
+            mConnectivityManager.registerNetworkCallback(request, mNetworkCallback, mStatsHandler);
         }
 
         if (mDefaultNetworkCallback == null) {
             mDefaultNetworkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
+                    mIsConnectionAvailable = true;
                     updateViewState();
                 }
 
                 @Override
                 public void onLost(Network network) {
+                    mIsConnectionAvailable = false;
                     updateViewState();
                 }
             };
 
-            mConnectivityManager.registerDefaultNetworkCallback(mDefaultNetworkCallback);
+            mConnectivityManager.registerDefaultNetworkCallback(mDefaultNetworkCallback,
+                    mTrafficHandler);
         }
     }
 
@@ -421,6 +422,7 @@ public class NetworkTraffic extends TextView {
 
         mObserver.unobserve();
         mTrafficHandler.removeCallbacksAndMessages(null);
+        mStatsHandler.removeCallbacksAndMessages(null);
         unregisterNetworkCallbacks();
     }
 
@@ -459,10 +461,6 @@ public class NetworkTraffic extends TextView {
         public void onChange(boolean selfChange) {
             updateSettings();
         }
-    }
-
-    private boolean isConnectionAvailable() {
-        return mConnectivityManager.getActiveNetwork() != null;
     }
 
     private void updateSettings() {
@@ -535,24 +533,6 @@ public class NetworkTraffic extends TextView {
         if (mDrawable != null) {
             mDrawable.setColorFilter(
                     new PorterDuffColorFilter(mIconTint, PorterDuff.Mode.MULTIPLY));
-        }
-    }
-
-    private static class LinkPropertiesHolder {
-        private final Network mNetwork;
-        private final LinkProperties mLinkProperties;
-
-        public LinkPropertiesHolder(Network network, LinkProperties linkProperties) {
-            mNetwork = network;
-            mLinkProperties = linkProperties;
-        }
-
-        public Network getNetwork() {
-            return mNetwork;
-        }
-
-        public LinkProperties getLinkProperties() {
-            return mLinkProperties;
         }
     }
 }
