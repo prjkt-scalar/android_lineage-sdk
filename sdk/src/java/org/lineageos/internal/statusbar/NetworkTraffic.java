@@ -308,6 +308,7 @@ public class NetworkTraffic extends TextView {
         if (mNetworkCallback != null) {
             mConnectivityManager.unregisterNetworkCallback(mNetworkCallback);
             mNetworkCallback = null;
+            mLinkPropertiesMap.clear();
         }
         if (mDefaultNetworkCallback != null) {
             mConnectivityManager.unregisterNetworkCallback(mDefaultNetworkCallback);
