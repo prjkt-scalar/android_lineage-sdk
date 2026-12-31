@@ -317,8 +317,8 @@ public class NetworkTraffic extends TextView {
     }
 
     private void manageNetworkCallbacks() {
-        if (mMode == MODE_DISABLED) {
-            // Unregister callbacks if disabling
+        if (mMode == MODE_DISABLED || mPosition != mViewPosition) {
+            // Unregister callbacks if not shown here
             unregisterNetworkCallbacks();
             return;
         }
@@ -371,6 +371,7 @@ public class NetworkTraffic extends TextView {
 
     public void setViewPosition(int vpos) {
         mViewPosition = vpos;
+        updateSettings();
     }
 
     private final LineageStatusBarItem.DarkReceiver mDarkReceiver =
